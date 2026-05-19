@@ -1,0 +1,179 @@
+---
+- name: Enterprise XenServer Snapshot Auto Cleanup
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    snapshot_retention_minutes: 1
+
+  tasks:
+
+  ####################################################################
+  # VERIFY XE ACCESS
+  ####################################################################
+
+  - name: Verify xe access
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe host-list params=name-label
+      "
+    register: xe_access
+    changed_when: false
+
+  - name: Fail if xe access unavailable
+    fail:
+      msg: "Unable to access xe CLI"
+    when: xe_access.stdout | trim == ""
+
+  ####################################################################
+  # GET ALL SNAPSHOTS
+  ####################################################################
+
+  - name: Get all snapshots
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      xe snapshot-list params=uuid,name-label,snapshot-time
+      "
+    register: snapshot_data
+    changed_when: false
+
+  ####################################################################
+  # SAVE SNAPSHOT OUTPUT
+  ####################################################################
+
+  - name: Save snapshot raw data
+    copy:
+      content: "{{ snapshot_data.stdout }}"
+      dest: /tmp/xen_snapshot_cleanup.txt
+
+  ####################################################################
+  # IDENTIFY OLD SNAPSHOTS BASED ON MINUTES
+  ####################################################################
+
+  - name: Get snapshots older than retention minutes
+    shell: |
+      CURRENT_DATE=$(date +%s)
+
+      awk '
+      /uuid/ {
+          uuid=$5
+      }
+
+      /snapshot-time/ {
+
+          snaptime=$5
+
+          gsub(/T/, " ", snaptime)
+          gsub(/\..*/, "", snaptime)
+
+          cmd="date -d \"" snaptime "\" +%s"
+
+          cmd | getline snapdate
+          close(cmd)
+
+          age_minutes=int(('"$CURRENT_DATE"' - snapdate)/60)
+
+          if(age_minutes > '"{{ snapshot_retention_minutes }}"')
+              print uuid
+      }
+      ' /tmp/xen_snapshot_cleanup.txt
+    register: old_snapshots
+    changed_when: false
+
+  ####################################################################
+  # SHOW OLD SNAPSHOTS
+  ####################################################################
+
+  - name: Show snapshots exceeding retention
+    debug:
+      var: old_snapshots.stdout_lines
+
+  ####################################################################
+  # DELETE OLD SNAPSHOTS
+  ####################################################################
+
+  - name: Delete snapshots older than retention minutes
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      SNAP_UUID='{{ item }}'
+
+      SNAP_NAME=\$(xe vm-param-get uuid=\$SNAP_UUID param-name=name-label)
+
+      echo 'Deleting OLD Snapshot => '\$SNAP_NAME
+
+      ############################################################
+      # REMOVE SNAPSHOT USING CLEAN METHOD
+      ############################################################
+
+      xe snapshot-uninstall snapshot-uuid=\$SNAP_UUID force=true || true
+
+      xe vm-destroy uuid=\$SNAP_UUID || true
+      "
+    loop: "{{ old_snapshots.stdout_lines }}"
+    ignore_errors: true
+
+  ####################################################################
+  # FIND ORPHAN SNAPSHOT VDIs
+  ####################################################################
+
+  - name: Find orphan snapshot VDIs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      for VDI in \$(xe vdi-list managed=true params=uuid --minimal | tr ',' ' ')
+      do
+
+          VBD=\$(xe vbd-list vdi-uuid=\$VDI --minimal)
+
+          IS_SNAPSHOT=\$(xe vdi-param-get uuid=\$VDI param-name=is-a-snapshot)
+
+          if [ -z \"\$VBD\" ] && [ \"\$IS_SNAPSHOT\" = \"true\" ]; then
+              echo \$VDI
+          fi
+
+      done
+      "
+    register: orphan_vdis
+    changed_when: false
+
+  ####################################################################
+  # SHOW ORPHAN VDIs
+  ####################################################################
+
+  - name: Show orphan VDIs
+    debug:
+      var: orphan_vdis.stdout_lines
+
+  ####################################################################
+  # DELETE ORPHAN SNAPSHOT VDIs
+  ####################################################################
+
+  - name: Delete orphan snapshot VDIs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo 'Deleting Orphan VDI => {{ item }}'
+
+      xe vdi-destroy uuid={{ item }} || true
+      "
+    loop: "{{ orphan_vdis.stdout_lines }}"
+    ignore_errors: true
+
+  ####################################################################
+  # FINAL CLEANUP STATUS
+  ####################################################################
+
+  - name: Final cleanup summary
+    debug:
+      msg:
+        - "======================================"
+        - "Snapshot cleanup completed"
+        - "Retention Minutes = {{ snapshot_retention_minutes }}"
+        - "Snapshots Removed = {{ old_snapshots.stdout_lines | length }}"
+        - "Orphan VDIs Removed = {{ orphan_vdis.stdout_lines | length }}"
+        - "======================================"

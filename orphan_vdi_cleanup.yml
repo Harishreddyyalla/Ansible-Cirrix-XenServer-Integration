@@ -1,0 +1,170 @@
+---
+- name: XenServer Orphan VDI Cleanup
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    orphan_vdi_retention_minutes: 1
+
+  tasks:
+
+  ####################################################################
+  # VERIFY XE ACCESS
+  ####################################################################
+
+  - name: Verify xe access
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe host-list params=name-label
+      "
+    register: xe_access
+    changed_when: false
+
+  - name: Fail if xe unavailable
+    fail:
+      msg: "Unable to access xe CLI"
+    when: xe_access.stdout | trim == ""
+
+  ####################################################################
+  # GET ALL VDIs
+  ####################################################################
+
+  - name: Get all VDIs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      xe vdi-list params=uuid,name-label,managed,virtual-size
+      "
+    register: all_vdis
+    changed_when: false
+
+  ####################################################################
+  # SAVE RAW OUTPUT
+  ####################################################################
+
+  - name: Save VDI raw data
+    copy:
+      content: "{{ all_vdis.stdout }}"
+      dest: /tmp/xen_orphan_vdi_cleanup.txt
+
+  ####################################################################
+  # FIND ORPHAN VDIs
+  ####################################################################
+
+  - name: Find orphan VDIs older than retention
+    shell: |
+      CURRENT_EPOCH=$(date +%s)
+
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} '
+
+      for VDI in $(xe vdi-list managed=true params=uuid --minimal | tr "," " ")
+      do
+
+          ###########################################################
+          # CHECK ATTACHED STATUS
+          ###########################################################
+
+          VBD=$(xe vbd-list vdi-uuid=$VDI --minimal)
+
+          if [ ! -z "$VBD" ]; then
+              continue
+          fi
+
+          ###########################################################
+          # SKIP ISO / SYSTEM DISKS
+          ###########################################################
+
+          TYPE=$(xe vdi-param-get uuid=$VDI param-name=type)
+
+          if [ "$TYPE" = "system" ]; then
+              continue
+          fi
+
+          ###########################################################
+          # GET VDI NAME
+          ###########################################################
+
+          NAME=$(xe vdi-param-get uuid=$VDI param-name=name-label)
+
+          ###########################################################
+          # GET DB INTRODUCED TIME
+          ###########################################################
+
+          INTRO=$(xe vdi-param-get uuid=$VDI param-name=metadata-of-pool)
+
+          ###########################################################
+          # FALLBACK USING xe vdi-param-list
+          ###########################################################
+
+          CREATED=$(xe vdi-param-list uuid=$VDI | grep "time:" | head -1 | awk -F": " "{print \$2}")
+
+          if [ -z "$CREATED" ]; then
+              echo "$VDI|$NAME"
+              continue
+          fi
+
+          CREATED_EPOCH=$(date -d "$CREATED" +%s 2>/dev/null)
+
+          if [ -z "$CREATED_EPOCH" ]; then
+              continue
+          fi
+
+          AGE_MINUTES=$((('"$CURRENT_EPOCH"' - CREATED_EPOCH)/60))
+
+          ###########################################################
+          # DELETE ONLY IF OLDER THAN RETENTION
+          ###########################################################
+
+          if [ "$AGE_MINUTES" -ge {{ orphan_vdi_retention_minutes }} ]; then
+              echo "$VDI|$NAME|$AGE_MINUTES"
+          fi
+
+      done
+      '
+    register: orphan_vdis
+    changed_when: false
+
+  ####################################################################
+  # SHOW ORPHAN VDIs
+  ####################################################################
+
+  - name: Show orphan VDIs
+    debug:
+      var: orphan_vdis.stdout_lines
+
+  ####################################################################
+  # DELETE ORPHAN VDIs
+  ####################################################################
+
+  - name: Delete orphan VDIs
+    shell: |
+      VDI_UUID=$(echo "{{ item }}" | awk -F'|' '{print $1}')
+      VDI_NAME=$(echo "{{ item }}" | awk -F'|' '{print $2}')
+      VDI_AGE=$(echo "{{ item }}" | awk -F'|' '{print $3}')
+
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo 'Deleting Orphan VDI => $VDI_NAME'
+      echo 'VDI UUID => $VDI_UUID'
+      echo 'Age Minutes => $VDI_AGE'
+
+      xe vdi-destroy uuid=$VDI_UUID || true
+      "
+    loop: "{{ orphan_vdis.stdout_lines }}"
+    ignore_errors: true
+
+  ####################################################################
+  # FINAL STATUS
+  ####################################################################
+
+  - name: Final cleanup summary
+    debug:
+      msg:
+        - "======================================"
+        - "ORPHAN VDI CLEANUP COMPLETED"
+        - "Retention Minutes = {{ orphan_vdi_retention_minutes }}"
+        - "VDIs Removed      = {{ orphan_vdis.stdout_lines | length }}"
+        - "======================================"

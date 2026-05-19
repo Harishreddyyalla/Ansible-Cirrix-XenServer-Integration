@@ -1,0 +1,109 @@
+---
+- name: Reboot single Xen VM
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  tasks:
+
+    #################################################################
+    # VALIDATE INPUT
+    #################################################################
+
+    - name: Validate input
+      fail:
+        msg: "Pass vm_name variable"
+      when:
+        - vm_name is not defined or vm_name | trim == ""
+
+    #################################################################
+    # CHECK VM EXISTS
+    #################################################################
+
+    - name: Check VM exists on Xen host
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=name-label --minimal
+        "
+      register: vm_check
+      changed_when: false
+
+    - name: Fail if VM not found
+      fail:
+        msg: "VM {{ vm_name }} not found on {{ inventory_hostname }}"
+      when: vm_check.stdout | trim == ""
+
+    #################################################################
+    # GET CURRENT VM STATE
+    #################################################################
+
+    - name: Get current VM power state
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=power-state --minimal
+        "
+      register: vm_state
+      changed_when: false
+
+    - name: Show current VM state
+      debug:
+        msg: "VM {{ vm_name }} current state = {{ vm_state.stdout | trim }}"
+
+    #################################################################
+    # REBOOT VM
+    #################################################################
+
+    - name: Reboot running VM
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-reboot vm='{{ vm_name }}' force=true
+        "
+      register: reboot_result
+      when:
+        - vm_state.stdout | trim == "running"
+
+    #################################################################
+    # HANDLE POWERED OFF VM
+    #################################################################
+
+    - name: Skip reboot if VM is powered off
+      debug:
+        msg: "VM {{ vm_name }} is powered off. Reboot not possible."
+      when:
+        - vm_state.stdout | trim != "running"
+
+    #################################################################
+    # WAIT AFTER REBOOT
+    #################################################################
+
+    - name: Wait for VM reboot
+      pause:
+        seconds: 15
+      when:
+        - vm_state.stdout | trim == "running"
+
+    #################################################################
+    # GET FINAL STATE
+    #################################################################
+
+    - name: Get final VM power state
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=power-state --minimal
+        "
+      register: final_vm_state
+      changed_when: false
+
+    #################################################################
+    # SHOW RESULTS
+    #################################################################
+
+    - name: Show reboot result
+      debug:
+        msg:
+          - "VM Name      : {{ vm_name }}"
+          - "Action        : Reboot"
+          - "Final State   : {{ final_vm_state.stdout | trim }}"
+          - "Xen Host      : {{ inventory_hostname }}"

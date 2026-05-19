@@ -1,0 +1,89 @@
+---
+- name: Power ON/OFF single Xen VM
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  tasks:
+
+    - name: Validate input
+      fail:
+        msg: "Pass vm_name and vm_power_action (on/off)"
+      when:
+        - vm_name is not defined or vm_name | trim == ""
+        - vm_power_action is not defined or vm_power_action not in ['on', 'off']
+
+    - name: Check VM exists on Xen host
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=name-label --minimal
+        "
+      register: vm_check
+      changed_when: false
+
+    - name: Fail if VM not found
+      fail:
+        msg: "VM {{ vm_name }} not found on {{ inventory_hostname }}"
+      when: vm_check.stdout | trim == ""
+
+    - name: Get current VM power state
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=power-state --minimal
+        "
+      register: vm_state
+      changed_when: false
+
+    - name: Show current VM state
+      debug:
+        msg: "VM {{ vm_name }} current state = {{ vm_state.stdout | trim }}"
+
+    - name: Power OFF VM
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-shutdown vm='{{ vm_name }}'
+        "
+      register: poweroff_result
+      when:
+        - vm_power_action == "off"
+        - vm_state.stdout | trim == "running"
+
+    - name: Power ON VM
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-start vm='{{ vm_name }}'
+        "
+      register: poweron_result
+      when:
+        - vm_power_action == "on"
+        - vm_state.stdout | trim != "running"
+
+    - name: Show action result
+      debug:
+        msg: >-
+          {{
+            poweroff_result.stdout if (poweroff_result is defined and poweroff_result.stdout is defined)
+            else
+            poweron_result.stdout if (poweron_result is defined and poweron_result.stdout is defined)
+            else
+            'No action needed'
+          }}
+
+    - name: Get final VM power state
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list name-label='{{ vm_name }}' params=power-state --minimal
+        "
+      register: final_vm_state
+      changed_when: false
+
+    - name: Show final VM state
+      debug:
+        msg:
+          - "VM Name      : {{ vm_name }}"
+          - "Requested     : {{ vm_power_action }}"
+          - "Final State   : {{ final_vm_state.stdout | trim }}"
+          - "Xen Host      : {{ inventory_hostname }}"
+

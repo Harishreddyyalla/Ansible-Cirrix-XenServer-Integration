@@ -1,0 +1,409 @@
+---
+- name: Advanced XenServer Pool Health and Infra Audit Report
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    report_dir: "/var/log/xen-health-reports"
+
+  tasks:
+
+  #####################################################################
+  # GENERATE REPORT TIMESTAMP
+  #####################################################################
+
+  - name: Generate timestamp
+    shell: date +%Y%m%d-%H%M%S
+    register: report_time
+    changed_when: false
+
+  - name: Set report filename
+    set_fact:
+      report_file: "{{ report_dir }}/advanced_pool_health_{{ inventory_hostname }}_{{ report_time.stdout }}.log"
+
+  #####################################################################
+  # CREATE REPORT DIRECTORY
+  #####################################################################
+
+  - name: Create report directory
+    file:
+      path: "{{ report_dir }}"
+      state: directory
+      mode: '0755'
+
+  #####################################################################
+  # VERIFY XE ACCESS
+  #####################################################################
+
+  - name: Verify xe access
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe host-list params=name-label
+      "
+    register: xe_access
+    changed_when: false
+
+  - name: Fail if xe access unavailable
+    fail:
+      msg: "Unable to access xe CLI"
+    when: xe_access.stdout | trim == ""
+
+  #####################################################################
+  # CPU UTILIZATION
+  #####################################################################
+
+  - name: CPU utilization
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ CPU UTILIZATION ================'
+
+      for HOST in \$(xe host-list params=uuid --minimal | tr ',' ' ')
+      do
+          HOSTNAME=\$(xe host-param-get uuid=\$HOST param-name=name-label)
+
+          CPU_COUNT=\$(xe host-cpu-list host=\$HOST --minimal | awk -F',' '{print NF}')
+
+          echo 'Host Name      : '\$HOSTNAME
+          echo 'CPU Count      : '\$CPU_COUNT
+          echo '------------------------------------------------'
+      done
+      "
+    register: cpu_status
+    changed_when: false
+
+  #####################################################################
+  # MEMORY UTILIZATION
+  #####################################################################
+
+  - name: Memory utilization
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ MEMORY UTILIZATION ================'
+
+      for HOST in \$(xe host-list params=uuid --minimal | tr ',' ' ')
+      do
+
+          HOSTNAME=\$(xe host-param-get uuid=\$HOST param-name=name-label)
+
+          TOTAL=\$(xe host-param-get uuid=\$HOST param-name=memory-total)
+
+          FREE=\$(xe host-compute-free-memory host=\$HOST)
+
+          USED=\$((TOTAL - FREE))
+
+          USED_PERCENT=\$(echo \"scale=2; (\$USED*100)/\$TOTAL\" | bc)
+
+          echo 'Host Name      : '\$HOSTNAME
+          echo 'Total Memory   : '\$((TOTAL/1024/1024/1024))' GB'
+          echo 'Used Memory    : '\$((USED/1024/1024/1024))' GB'
+          echo 'Free Memory    : '\$((FREE/1024/1024/1024))' GB'
+          echo 'Usage Percent  : '\$USED_PERCENT'%'
+          echo '------------------------------------------------'
+      done
+      "
+    register: memory_status
+    changed_when: false
+
+  #####################################################################
+  # STORAGE REPOSITORY STATUS
+  #####################################################################
+
+  - name: Storage repository status
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ STORAGE REPOSITORY STATUS ================'
+
+      for SR in \$(xe sr-list params=uuid --minimal | tr ',' ' ')
+      do
+
+          NAME=\$(xe sr-param-get uuid=\$SR param-name=name-label)
+
+          TYPE=\$(xe sr-param-get uuid=\$SR param-name=type)
+
+          TOTAL=\$(xe sr-param-get uuid=\$SR param-name=physical-size)
+
+          USED=\$(xe sr-param-get uuid=\$SR param-name=physical-utilisation)
+
+          FREE=\$((TOTAL - USED))
+
+          PERCENT=\$(echo \"scale=2; (\$USED*100)/\$TOTAL\" | bc)
+
+          echo 'SR Name        : '\$NAME
+          echo 'SR UUID        : '\$SR
+          echo 'SR Type        : '\$TYPE
+          echo 'Total Size     : '\$((TOTAL/1024/1024/1024))' GB'
+          echo 'Used Size      : '\$((USED/1024/1024/1024))' GB'
+          echo 'Free Size      : '\$((FREE/1024/1024/1024))' GB'
+          echo 'Usage Percent  : '\$PERCENT'%'
+          echo '------------------------------------------------'
+      done
+      "
+    register: sr_status
+    changed_when: false
+
+  #####################################################################
+  # NEWLY ADDED LUNS
+  #####################################################################
+
+  - name: Newly added LUNs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ NEWLY ADDED LUNS ================'
+
+      xe sr-list params=name-label,uuid,type
+      "
+    register: new_luns
+    changed_when: false
+
+  #####################################################################
+  # NIC STATUS
+  #####################################################################
+
+  - name: NIC status
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ NIC STATUS ================'
+
+      xe pif-list params=device,carrier,host-name-label,management
+      "
+    register: nic_status
+    changed_when: false
+
+  #####################################################################
+  # NIC BOND STATUS
+  #####################################################################
+
+  - name: NIC bonding status
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ NIC BOND STATUS ================'
+
+      xe bond-list params=uuid,master,slaves
+      "
+    register: bond_status
+    changed_when: false
+
+  #####################################################################
+  # DISCONNECTED NICS
+  #####################################################################
+
+  - name: Find disconnected NICs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ DISCONNECTED NICS ================'
+
+      xe pif-list params=device,carrier,host-name-label | \
+      awk '
+      /device/ {dev=\$5}
+      /carrier/ {carrier=\$5}
+      /host-name-label/ {
+          host=\$5
+          if(carrier==\"false\")
+              print \"Host:\",host,\"NIC:\",dev,\"STATUS: DISCONNECTED\"
+      }'
+      "
+    register: disconnected_nics
+    changed_when: false
+
+  #####################################################################
+  # RECENT NIC DISCONNECTION EVENTS
+  #####################################################################
+
+  - name: Recently disconnected NIC logs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ RECENT NIC DISCONNECTION EVENTS ================'
+
+      grep -i 'link down' /var/log/messages | tail -50
+      "
+    register: nic_logs
+    changed_when: false
+    ignore_errors: true
+
+  #####################################################################
+  # HA STATUS
+  #####################################################################
+
+  - name: HA state
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ HA STATUS ================'
+
+      xe pool-list params=name-label,ha-enabled
+      "
+    register: ha_status
+    changed_when: false
+
+  #####################################################################
+  # POOL HEALTH
+  #####################################################################
+
+  - name: Pool health
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ POOL HEALTH ================'
+
+      xe pool-list
+      "
+    register: pool_health
+    changed_when: false
+
+  #####################################################################
+  # RUNNING VMS
+  #####################################################################
+
+  - name: Running VMs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ RUNNING VMS ================'
+
+      xe vm-list power-state=running is-control-domain=false \
+      params=name-label,power-state,resident-on
+      "
+    register: running_vms
+    changed_when: false
+
+  #####################################################################
+  # POWERED OFF VMS
+  #####################################################################
+
+  - name: Powered OFF VMs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ POWERED OFF VMS ================'
+
+      xe vm-list power-state=halted is-control-domain=false \
+      params=name-label,power-state
+      "
+    register: poweredoff_vms
+    changed_when: false
+
+  #####################################################################
+  # ALL VM INVENTORY
+  #####################################################################
+
+  - name: All VM inventory
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      echo '================ ALL VM INVENTORY ================'
+
+      xe vm-list is-control-domain=false \
+      params=name-label,power-state,resident-on
+      "
+    register: all_vms
+    changed_when: false
+
+  #####################################################################
+  # SAVE REPORT LOCALLY ON ANSIBLE SERVER
+  #####################################################################
+
+  - name: Save report
+    copy:
+      dest: "{{ report_file }}"
+      mode: '0644'
+      content: |
+        ==================================================
+        ADVANCED XENSERVER POOL HEALTH REPORT
+        ==================================================
+
+        REPORT DATE:
+        {{ report_time.stdout }}
+
+        ==================================================
+        XE ACCESS
+        ==================================================
+        {{ xe_access.stdout }}
+
+        ==================================================
+        CPU STATUS
+        ==================================================
+        {{ cpu_status.stdout }}
+
+        ==================================================
+        MEMORY STATUS
+        ==================================================
+        {{ memory_status.stdout }}
+
+        ==================================================
+        STORAGE STATUS
+        ==================================================
+        {{ sr_status.stdout }}
+
+        ==================================================
+        NEW LUNS
+        ==================================================
+        {{ new_luns.stdout }}
+
+        ==================================================
+        NIC STATUS
+        ==================================================
+        {{ nic_status.stdout }}
+
+        ==================================================
+        NIC BOND STATUS
+        ==================================================
+        {{ bond_status.stdout }}
+
+        ==================================================
+        DISCONNECTED NICS
+        ==================================================
+        {{ disconnected_nics.stdout }}
+
+        ==================================================
+        RECENT NIC LOGS
+        ==================================================
+        {{ nic_logs.stdout }}
+
+        ==================================================
+        HA STATUS
+        ==================================================
+        {{ ha_status.stdout }}
+
+        ==================================================
+        POOL HEALTH
+        ==================================================
+        {{ pool_health.stdout }}
+
+        ==================================================
+        RUNNING VMS
+        ==================================================
+        {{ running_vms.stdout }}
+
+        ==================================================
+        POWERED OFF VMS
+        ==================================================
+        {{ poweredoff_vms.stdout }}
+
+        ==================================================
+        ALL VM INVENTORY
+        ==================================================
+        {{ all_vms.stdout }}
+
+  #####################################################################
+  # FINAL OUTPUT
+  #####################################################################
+
+  - name: Show report location
+    debug:
+      msg:
+        - "=========================================="
+        - "Advanced XenServer Audit Completed"
+        - "Report Location:"
+        - "{{ report_file }}"
+        - "=========================================="

@@ -1,0 +1,119 @@
+---
+#################################################################
+# VM EXISTENCE CHECK
+#################################################################
+
+- name: Check if VM exists
+  shell: |
+    xe vm-list name-label="{{ vm.vm_name }}" --minimal
+  register: vm_check
+  changed_when: false
+
+- name: Skip missing VM
+  debug:
+    msg: "VM {{ vm.vm_name }} does not exist"
+  when: vm_check.stdout == ""
+
+#################################################################
+# GET CURRENT POWER STATE
+#################################################################
+
+- name: Get VM power state
+  shell: |
+    xe vm-param-get uuid={{ vm_check.stdout }} param-name=power-state
+  register: vm_power_state
+  changed_when: false
+  when: vm_check.stdout != ""
+
+- name: Show current power state
+  debug:
+    msg: "VM {{ vm.vm_name }} current power state = {{ vm_power_state.stdout }}"
+  when: vm_check.stdout != ""
+
+#################################################################
+# MEMORY VALIDATION BEFORE POWER ON
+#################################################################
+
+- name: Calculate projected memory usage
+  set_fact:
+    projected_used_memory: >-
+      {{
+        (used_memory_bytes | int) +
+        ((vm.memory_mb | int) * 1024 * 1024)
+      }}
+
+- name: Calculate projected memory percent
+  set_fact:
+    projected_memory_percent: >-
+      {{
+        (
+          (projected_used_memory | float) /
+          (total_memory_bytes | float)
+        ) * 100
+      }}
+
+- name: Show projected memory
+  debug:
+    msg:
+      - "VM Requested Memory : {{ vm.memory_mb }} MB"
+      - "Projected Host Usage : {{ (projected_memory_percent | float) | round(2) }} %"
+
+#################################################################
+# POWER ON VM SAFELY
+#################################################################
+
+- name: Power ON VM safely
+  shell: |
+    xe vm-start uuid={{ vm_check.stdout }}
+  register: poweron_result
+  when:
+    - vm.power_state == "powered-on"
+    - vm_power_state.stdout != "running"
+    - (projected_memory_percent | float) < (safe_memory_threshold_percent | float)
+
+- name: Show power ON result
+  debug:
+    var: poweron_result.stdout
+  when:
+    - poweron_result is defined
+    - poweron_result.stdout is defined
+
+- name: Skip VM due to memory threshold
+  debug:
+    msg: >-
+      Skipping VM {{ vm.vm_name }}
+      because projected memory usage would become
+      {{ (projected_memory_percent | float) | round(2) }}%
+  when:
+    - vm.power_state == "powered-on"
+    - (projected_memory_percent | float) >= (safe_memory_threshold_percent | float)
+
+#################################################################
+# POWER OFF VM
+#################################################################
+
+- name: Shutdown VM
+  shell: |
+    xe vm-shutdown uuid={{ vm_check.stdout }}
+  register: shutdown_result
+  when:
+    - vm.power_state == "powered-off"
+    - vm_power_state.stdout == "running"
+
+- name: Show shutdown result
+  debug:
+    var: shutdown_result.stdout
+  when:
+    - shutdown_result is defined
+    - shutdown_result.stdout is defined
+
+#################################################################
+# FINAL STATUS
+#################################################################
+
+- name: Final VM status
+  debug:
+    msg:
+      - "VM Name        : {{ vm.vm_name }}"
+      - "Desired State  : {{ vm.power_state }}"
+      - "Current State  : {{ vm_power_state.stdout }}"

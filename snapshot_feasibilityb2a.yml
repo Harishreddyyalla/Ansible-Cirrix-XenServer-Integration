@@ -1,0 +1,303 @@
+---
+- name: Enterprise XenServer Snapshot Feasibility and Execution
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    max_allowed_utilization: 80
+    snapshot_name: "{{ vm_name }}-snapshot-{{ lookup('pipe', 'date +%Y%m%d-%H%M%S') }}"
+
+  tasks:
+
+  #################################################################
+  # VALIDATE INPUT
+  #################################################################
+
+  - name: Validate vm_name variable
+    fail:
+      msg: "Please provide vm_name using -e 'vm_name=<VM_NAME>'"
+    when: vm_name is not defined
+
+  #################################################################
+  # VERIFY XE ACCESS
+  #################################################################
+
+  - name: Verify xe command access
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe host-list params=name-label
+      "
+    register: xe_access_test
+    changed_when: false
+
+  - name: Show xe access
+    debug:
+      var: xe_access_test.stdout_lines
+
+  - name: Fail if xe access failed
+    fail:
+      msg: "Unable to access xe commands on XenServer"
+    when: xe_access_test.stdout | trim == ""
+
+  #################################################################
+  # GET VM UUID
+  #################################################################
+
+  - name: Get VM UUID
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-list name-label='{{ vm_name }}' params=uuid --minimal
+      "
+    register: vm_uuid_cmd
+    changed_when: false
+
+  - name: Show VM UUID
+    debug:
+      var: vm_uuid_cmd.stdout
+
+  - name: Fail if VM not found
+    fail:
+      msg: "VM {{ vm_name }} not found in XenServer"
+    when: vm_uuid_cmd.stdout | trim == ""
+
+  - name: Set VM UUID
+    set_fact:
+      vm_uuid: "{{ vm_uuid_cmd.stdout | trim }}"
+
+  #################################################################
+  # GET VM POWER STATE
+  #################################################################
+
+  - name: Get VM power state
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-param-get uuid={{ vm_uuid }} param-name=power-state
+      "
+    register: vm_power_state
+    changed_when: false
+
+  - name: Show VM power state
+    debug:
+      msg: "VM Power State = {{ vm_power_state.stdout }}"
+
+  #################################################################
+  # GET VM VDIS
+  #################################################################
+
+  - name: Get VM VDI UUIDs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vbd-list vm-uuid={{ vm_uuid }} type=Disk params=vdi-uuid --minimal
+      "
+    register: vdi_uuid_cmd
+    changed_when: false
+
+  - name: Show VDI UUID output
+    debug:
+      var: vdi_uuid_cmd.stdout
+
+  - name: Fail if VDI not found
+    fail:
+      msg: "No VDI attached to VM {{ vm_name }}"
+    when: vdi_uuid_cmd.stdout | trim == ""
+
+  - name: Set primary VDI UUID
+    set_fact:
+      vdi_uuid: "{{ (vdi_uuid_cmd.stdout.split(','))[0] | trim }}"
+
+  #################################################################
+  # GET TOTAL VM DISK SIZE
+  #################################################################
+
+  - name: Calculate VM total disk size
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} '
+
+      TOTAL=0
+
+      for VDI in $(xe vbd-list vm-uuid={{ vm_uuid }} type=Disk params=vdi-uuid --minimal | tr "," " ")
+      do
+          SIZE=$(xe vdi-param-get uuid=$VDI param-name=virtual-size)
+          TOTAL=$((TOTAL + SIZE))
+      done
+
+      echo $TOTAL
+      '
+    register: vm_disk_size
+    changed_when: false
+
+  - name: Show VM total disk size
+    debug:
+      msg: "VM Total Disk Size Bytes = {{ vm_disk_size.stdout }}"
+
+  - name: Set VM disk size fact
+    set_fact:
+      vm_total_disk_bytes: "{{ vm_disk_size.stdout | int }}"
+
+  #################################################################
+  # GET SR UUID
+  #################################################################
+
+  - name: Get SR UUID
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vdi-param-get uuid={{ vdi_uuid }} param-name=sr-uuid
+      "
+    register: sr_uuid_cmd
+    changed_when: false
+
+  - name: Show SR UUID
+    debug:
+      var: sr_uuid_cmd.stdout
+
+  - name: Fail if SR UUID not found
+    fail:
+      msg: "Unable to determine SR UUID"
+    when: sr_uuid_cmd.stdout | trim == ""
+
+  - name: Set SR UUID
+    set_fact:
+      sr_uuid: "{{ sr_uuid_cmd.stdout | trim }}"
+
+  #################################################################
+  # GET SR DETAILS
+  #################################################################
+
+  - name: Get SR name
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe sr-param-get uuid={{ sr_uuid }} param-name=name-label
+      "
+    register: sr_name_cmd
+    changed_when: false
+
+  - name: Get SR physical size
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe sr-param-get uuid={{ sr_uuid }} param-name=physical-size
+      "
+    register: sr_size_cmd
+    changed_when: false
+
+  - name: Get SR utilization
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe sr-param-get uuid={{ sr_uuid }} param-name=physical-utilisation
+      "
+    register: sr_util_cmd
+    changed_when: false
+
+  #################################################################
+  # CALCULATE STORAGE VALUES
+  #################################################################
+
+  - name: Set SR facts
+    set_fact:
+      sr_size: "{{ sr_size_cmd.stdout | int }}"
+      sr_util: "{{ sr_util_cmd.stdout | int }}"
+
+  - name: Calculate projected utilization
+    set_fact:
+      projected_util_bytes: "{{ (sr_util | int) + (vm_total_disk_bytes | int) }}"
+
+  - name: Calculate utilization percentages
+    set_fact:
+      current_util_percent: >-
+        {{
+          (
+            (sr_util | float / sr_size | float) * 100
+          ) | round(2) | float
+        }}
+
+      projected_util_percent: >-
+        {{
+          (
+            (projected_util_bytes | float / sr_size | float) * 100
+          ) | round(2) | float
+        }}
+
+  #################################################################
+  # DISPLAY STORAGE ANALYSIS
+  #################################################################
+
+  - name: Show storage statistics
+    debug:
+      msg:
+        - "======================================"
+        - "SR Name                 = {{ sr_name_cmd.stdout }}"
+        - "Current Utilization     = {{ current_util_percent }}%"
+        - "Projected Utilization   = {{ projected_util_percent }}%"
+        - "Allowed Utilization     = {{ max_allowed_utilization }}%"
+        - "VM Disk Size GB         = {{ ((vm_total_disk_bytes | float) / 1073741824) | round(2) }}"
+        - "======================================"
+
+  #################################################################
+  # FEASIBILITY CHECK
+  #################################################################
+
+  - name: Abort snapshot if projected utilization exceeds threshold
+    fail:
+      msg:
+        - "======================================"
+        - "SNAPSHOT ABORTED"
+        - "Projected SR Utilization = {{ projected_util_percent }}%"
+        - "Allowed Utilization      = {{ max_allowed_utilization }}%"
+        - "======================================"
+    when:
+      - (projected_util_percent | float) > (max_allowed_utilization | float)
+
+  #################################################################
+  # CREATE SNAPSHOT
+  #################################################################
+
+  - name: Create VM snapshot
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-snapshot vm={{ vm_uuid }} new-name-label='{{ snapshot_name }}'
+      "
+    register: snapshot_result
+
+  - name: Show snapshot UUID
+    debug:
+      var: snapshot_result.stdout
+
+  - name: Fail if snapshot failed
+    fail:
+      msg: "Snapshot creation failed"
+    when: snapshot_result.stdout | trim == ""
+
+  - name: Set snapshot UUID
+    set_fact:
+      snapshot_uuid: "{{ snapshot_result.stdout | trim }}"
+
+  #################################################################
+  # CONVERT SNAPSHOT
+  #################################################################
+
+  - name: Convert snapshot to VM object
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe template-param-set is-a-template=false uuid={{ snapshot_uuid }}
+      "
+    ignore_errors: true
+
+  #################################################################
+  # FINAL STATUS
+  #################################################################
+
+  - name: Final snapshot result
+    debug:
+      msg:
+        - "======================================"
+        - "SNAPSHOT CREATED SUCCESSFULLY"
+        - "======================================"
+        - "VM Name               = {{ vm_name }}"
+        - "VM UUID               = {{ vm_uuid }}"
+        - "Snapshot Name         = {{ snapshot_name }}"
+        - "Snapshot UUID         = {{ snapshot_uuid }}"
+        - "Current SR Usage      = {{ current_util_percent }}%"
+        - "Projected SR Usage    = {{ projected_util_percent }}%"
+        - "======================================"

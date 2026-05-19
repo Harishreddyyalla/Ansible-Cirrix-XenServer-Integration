@@ -1,0 +1,96 @@
+---
+- name: Select Best Host
+  shell: |
+    ../scripts/select_best_host.sh \
+    {{ xen_api_host }} \
+    {{ xen_api_username }} \
+    {{ xen_api_password }}
+  register: selected_host
+
+- name: Select Best SR
+  shell: |
+    ../scripts/select_best_sr.sh \
+    {{ xen_api_host }} \
+    {{ xen_api_username }} \
+    {{ xen_api_password }}
+  register: selected_sr
+
+- name: Clone VM from template
+  shell: |
+    xe vm-install \
+    template="{{ vm.template }}" \
+    new-name-label="{{ vm.vm_name }}"
+  register: vm_uuid
+
+- name: Set VM description
+  shell: |
+    xe vm-param-set \
+    uuid={{ vm_uuid.stdout }} \
+    name-description="{{ vm.description }}"
+
+- name: Configure CPU topology
+  shell: |
+    xe vm-param-set uuid={{ vm_uuid.stdout }} \
+    VCPUs-max={{ vm.cpu_sockets | int * vm.cores_per_socket | int }} \
+    VCPUs-at-startup={{ vm.cpu_sockets | int * vm.cores_per_socket | int }} \
+    platform:cores-per-socket={{ vm.cores_per_socket }}
+
+- name: Configure Memory
+  shell: |
+    xe vm-memory-limits-set \
+    uuid={{ vm_uuid.stdout }} \
+    static-min={{ vm.memory_mb | int * 1024 * 1024 }} \
+    static-max={{ vm.memory_mb | int * 1024 * 1024 }} \
+    dynamic-min={{ vm.memory_mb | int * 1024 * 1024 }} \
+    dynamic-max={{ vm.memory_mb | int * 1024 * 1024 }}
+
+- name: Set affinity dynamically
+  shell: |
+    xe vm-param-set uuid={{ vm_uuid.stdout }} \
+    affinity="{{ selected_host.stdout }}"
+
+- name: Add Tags
+  shell: |
+    xe vm-param-add uuid={{ vm_uuid.stdout }} tags="{{ item }}"
+  loop: "{{ vm.tags.split(';') }}"
+
+- name: Add Extra Disks
+  shell: |
+    DISK_NAME=$(echo {{ item }} | cut -d':' -f1)
+    DISK_SIZE=$(echo {{ item }} | cut -d':' -f2)
+
+    VDI_UUID=$(xe vdi-create \
+    name-label=$DISK_NAME \
+    name-description=$DISK_NAME \
+    sr-uuid=$(xe sr-list name-label="{{ selected_sr.stdout }}" --minimal) \
+    virtual-size=${DISK_SIZE}GiB \
+    type=user)
+
+    xe vbd-create \
+    vm-uuid={{ vm_uuid.stdout }} \
+    vdi-uuid=$VDI_UUID \
+    device=autodetect \
+    bootable=false \
+    mode=RW \
+    type=Disk
+  loop: "{{ vm.extra_disks.split('|') }}"
+
+- name: Add NICs
+  shell: |
+    xe vif-create \
+    vm-uuid={{ vm_uuid.stdout }} \
+    network-uuid=$(xe network-list name-label="{{ item }}" --minimal) \
+    device=0
+  loop: "{{ vm.nics.split('|') }}"
+
+- name: Start VM
+  shell: |
+    xe vm-start uuid={{ vm_uuid.stdout }}
+
+- name: Validate VM Running
+  shell: |
+    xe vm-param-get uuid={{ vm_uuid.stdout }} param-name=power-state
+  register: vm_state
+
+- debug:
+    msg: "VM {{ vm.vm_name }} state = {{ vm_state.stdout }}"

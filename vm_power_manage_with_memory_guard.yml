@@ -1,0 +1,90 @@
+---
+- name: XenServer VM Resource Update and Safe PowerON
+  hosts: xenservers
+  gather_facts: no
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    vm_json_file: "../data/vm_data.json"
+    safe_memory_threshold_percent: 85
+
+  tasks:
+
+    #################################################################
+    # LOAD VM DATA
+    #################################################################
+
+    - name: Load VM JSON file
+      set_fact:
+        vm_data: "{{ lookup('file', vm_json_file) | from_json }}"
+
+    - name: Show loaded VMs
+      debug:
+        msg: "Loaded VM => {{ item.vm_name }}"
+      loop: "{{ vm_data }}"
+
+    #################################################################
+    # HOST MEMORY CHECK
+    #################################################################
+
+    - name: Get total host memory
+      shell: |
+        xe host-list params=memory-total --minimal
+      register: total_memory_raw
+      changed_when: false
+
+    - name: Get free host memory
+      shell: |
+        xe host-compute-free-memory
+      register: free_memory_raw
+      changed_when: false
+
+    - name: Debug host memory values
+      debug:
+        msg:
+          - "Total Memory Raw : {{ total_memory_raw.stdout }}"
+          - "Free Memory Raw  : {{ free_memory_raw.stdout }}"
+
+    - name: Set memory facts
+      set_fact:
+        total_memory_bytes: "{{ total_memory_raw.stdout | int }}"
+        free_memory_bytes: "{{ free_memory_raw.stdout | int }}"
+
+    - name: Validate memory values
+      fail:
+        msg: "Unable to get valid host memory values"
+      when:
+        - (total_memory_bytes | int) <= 0
+        - (free_memory_bytes | int) <= 0
+
+    - name: Calculate current memory usage
+      set_fact:
+        used_memory_bytes: "{{ (total_memory_bytes | int) - (free_memory_bytes | int) }}"
+        current_memory_percent: >-
+          {{
+            (
+              (
+                (total_memory_bytes | int) -
+                (free_memory_bytes | int)
+              ) / (total_memory_bytes | float)
+            ) * 100
+          }}
+
+    - name: Show host memory status
+      debug:
+        msg:
+          - "Total Memory : {{ ((total_memory_bytes | int) / 1024 / 1024 / 1024) | round(2) }} GB"
+          - "Free Memory  : {{ ((free_memory_bytes | int) / 1024 / 1024 / 1024) | round(2) }} GB"
+          - "Used Percent : {{ (current_memory_percent | float) | round(2) }} %"
+
+    #################################################################
+    # PROCESS EACH VM
+    #################################################################
+
+    - name: Process VM operations
+      include_tasks: vm_power_manage_tasks.yml
+      loop: "{{ vm_data }}"
+      loop_control:
+        loop_var: vm

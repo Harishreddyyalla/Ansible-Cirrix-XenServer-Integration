@@ -1,0 +1,291 @@
+---
+- name: Enterprise Dynamic Xen VM Deployment
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    vm_definitions: "{{ query('file', '../data/vm_data.json') | join | from_json }}"
+
+  tasks:
+
+  #####################################################################
+  # VALIDATE JSON
+  #####################################################################
+
+  - name: Validate VM definitions
+    debug:
+      var: vm_definitions
+
+  #####################################################################
+  # CHECK EXISTING VMs
+  #####################################################################
+
+  - name: Check if VM already exists
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-list name-label='{{ item.vm_name }}' params=uuid --minimal
+      "
+    register: vm_check
+    changed_when: false
+    failed_when: false
+    loop: "{{ vm_definitions }}"
+
+  #####################################################################
+  # SELECT BEST HOST FOR EACH VM
+  #####################################################################
+
+  - name: Select best available host
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} '
+
+      for HOST in $(xe host-list --minimal | tr "," "\n")
+      do
+          NAME=$(xe host-param-get uuid=$HOST param-name=name-label)
+
+          FREE=$(xe host-compute-free-memory host=$HOST)
+
+          TOTAL=$(xe host-param-get uuid=$HOST param-name=memory-total)
+
+          USED=$((TOTAL - FREE))
+
+          UTIL=$(echo "scale=0; ($USED*100)/$TOTAL" | bc)
+
+          if [ "$UTIL" -lt 75 ]; then
+              echo $NAME
+              break
+          fi
+      done
+      '
+    register: selected_hosts
+    loop: "{{ vm_definitions }}"
+    changed_when: false
+
+  #####################################################################
+  # SHOW HOST SELECTION
+  #####################################################################
+
+  - name: Show selected hosts
+    debug:
+      msg: "VM {{ item.0.vm_name }} -> Host {{ item.1.stdout }}"
+    loop: "{{ vm_definitions | zip(selected_hosts.results) | list }}"
+
+  #####################################################################
+  # DEPLOY VM FROM TEMPLATE
+  #####################################################################
+
+  - name: Deploy VM from template
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      TEMPLATE_UUID=\$(xe template-list name-label='{{ item.0.0.template }}' --minimal)
+
+      HOST_UUID=\$(xe host-list name-label='{{ item.0.1.stdout }}' --minimal)
+
+      xe vm-install \
+      template-uuid=\$TEMPLATE_UUID \
+      new-name-label='{{ item.0.0.vm_name }}' \
+      affinity=\$HOST_UUID
+      "
+    when: item.1.stdout == ""
+    loop: "{{ (vm_definitions | zip(selected_hosts.results) | list) | zip(vm_check.results) | list }}"
+
+  #####################################################################
+  # CONFIGURE CPU + MEMORY
+  #####################################################################
+
+  - name: Configure CPU topology and memory
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.vm_name }}' --minimal)
+
+      TOTAL_VCPU=$(({{ item.cpu_sockets }} * {{ item.cores_per_socket }}))
+
+      xe vm-param-set uuid=\$VM_UUID \
+      VCPUs-max=\$TOTAL_VCPU \
+      VCPUs-at-startup=\$TOTAL_VCPU \
+      platform:cores-per-socket={{ item.cores_per_socket }}
+
+      xe vm-memory-limits-set \
+      uuid=\$VM_UUID \
+      static-min={{ item.memory_mb | int * 1024 * 1024 }} \
+      static-max={{ item.memory_mb | int * 1024 * 1024 }} \
+      dynamic-min={{ item.memory_mb | int * 1024 * 1024 }} \
+      dynamic-max={{ item.memory_mb | int * 1024 * 1024 }}
+      "
+    loop: "{{ vm_definitions }}"
+
+  #####################################################################
+  # RENAME OS DISK
+  #####################################################################
+
+  - name: Rename OS disk
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.vm_name }}' --minimal)
+
+      VBD_UUID=\$(xe vbd-list vm-uuid=\$VM_UUID userdevice=0 --minimal)
+
+      VDI_UUID=\$(xe vbd-param-get uuid=\$VBD_UUID param-name=vdi-uuid)
+
+      xe vdi-param-set uuid=\$VDI_UUID \
+      name-label='{{ item.os_disk_name }}'
+      "
+    loop: "{{ vm_definitions }}"
+
+  #####################################################################
+  # CREATE + ATTACH EXTRA DISKS
+  #####################################################################
+
+  - name: Create and attach disks
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.0.vm_name }}' --minimal)
+
+      SR_UUID=\$(xe sr-list name-label='{{ item.0.sr }}' --minimal)
+
+      EXISTING_VDI=\$(xe vdi-list name-label='{{ item.1.name }}' --minimal)
+
+      if [ -z \"\$EXISTING_VDI\" ]; then
+
+          VDI_UUID=\$(xe vdi-create \
+          name-label='{{ item.1.name }}' \
+          sr-uuid=\$SR_UUID \
+          virtual-size={{ item.1.size | int * 1024 * 1024 * 1024 }} \
+          type=user)
+
+      else
+          VDI_UUID=\$EXISTING_VDI
+      fi
+
+      CHECK_ATTACH=\$(xe vbd-list vm-uuid=\$VM_UUID vdi-uuid=\$VDI_UUID --minimal)
+
+      if [ -z \"\$CHECK_ATTACH\" ]; then
+
+          LAST_DISK=\$(xe vbd-list vm-uuid=\$VM_UUID params=userdevice --minimal | tr ',' '\n' | sort -n | tail -1)
+
+          if [ -z \"\$LAST_DISK\" ]; then
+              DEVICE_ID=1
+          else
+              DEVICE_ID=\$((LAST_DISK + 1))
+          fi
+
+          xe vbd-create \
+          vm-uuid=\$VM_UUID \
+          vdi-uuid=\$VDI_UUID \
+          device=\$DEVICE_ID \
+          userdevice=\$DEVICE_ID \
+          mode=RW \
+          type=Disk \
+          bootable=false
+      fi
+      "
+    loop: "{{ vm_definitions | subelements('extra_disks', skip_missing=True) }}"
+
+  #####################################################################
+  # ADD NETWORK INTERFACES
+  #####################################################################
+
+  - name: Add NICs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.0.vm_name }}' --minimal)
+
+      NET_UUID=\$(xe network-list name-label='{{ item.1.network }}' --minimal)
+
+      CHECK_VIF=\$(xe vif-list vm-uuid=\$VM_UUID network-uuid=\$NET_UUID --minimal)
+
+      if [ -z \"\$CHECK_VIF\" ]; then
+
+          LAST_VIF=\$(xe vif-list vm-uuid=\$VM_UUID params=device --minimal | tr ',' '\n' | sort -n | tail -1)
+
+          if [ -z \"\$LAST_VIF\" ]; then
+              DEVICE_ID=0
+          else
+              DEVICE_ID=\$((LAST_VIF + 1))
+          fi
+
+          xe vif-create \
+          vm-uuid=\$VM_UUID \
+          network-uuid=\$NET_UUID \
+          device=\$DEVICE_ID
+      fi
+      "
+    loop: "{{ vm_definitions | subelements('nics', skip_missing=True) }}"
+
+  #####################################################################
+  # SET DESCRIPTION
+  #####################################################################
+
+  - name: Configure VM description
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.vm_name }}' --minimal)
+
+      xe vm-param-set uuid=\$VM_UUID \
+      name-description='{{ item.description }}'
+      "
+    loop: "{{ vm_definitions }}"
+
+  #####################################################################
+  # APPLY TAGS
+  #####################################################################
+
+  - name: Apply VM tags
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.0.vm_name }}' --minimal)
+
+      xe vm-param-clear uuid=\$VM_UUID param-name=tags
+
+      xe vm-param-add uuid=\$VM_UUID param-name=tags param-key='{{ item.1 }}'
+      "
+    loop: "{{ vm_definitions | subelements('tags', skip_missing=True) }}"
+    failed_when: false
+
+  #####################################################################
+  # POWER ON VMs
+  #####################################################################
+
+  - name: Power ON VMs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID=\$(xe vm-list name-label='{{ item.vm_name }}' --minimal)
+
+      CURRENT_STATE=\$(xe vm-param-get uuid=\$VM_UUID param-name=power-state)
+
+      if [ \"\$CURRENT_STATE\" != \"running\" ]; then
+          xe vm-start uuid=\$VM_UUID
+      fi
+      "
+    when: item.power_state == "powered-on"
+    loop: "{{ vm_definitions }}"
+
+  #####################################################################
+  # FINAL STATUS
+  #####################################################################
+
+  - name: Show final deployment status
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      xe vm-list name-label='{{ item.vm_name }}' \
+      params=name-label,power-state,resident-on
+      "
+    register: final_status
+    changed_when: false
+    loop: "{{ vm_definitions }}"
+
+  - name: Print deployment result
+    debug:
+      msg: "{{ item.stdout_lines }}"
+    loop: "{{ final_status.results }}"

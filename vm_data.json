@@ -1,0 +1,70 @@
+[
+  {
+    "vm_name": "DB01",
+    "template": "Ubuntu-22-Template",
+    "home_server": "CTRL4C-XEN04",
+    "cpu_sockets": 2,
+    "cores_per_socket": 3,
+    "memory_mb": 4096,
+    "power_state": "powered-off",
+    "sr": "Local storage",
+    "os_disk_name": "DB01_OS",
+    "description": "Database",
+    "tags": [
+      "Prod",
+      "Database"
+    ],
+    "extra_disks": [
+      {
+        "name": "DB01_DATA",
+        "size": 20
+      },
+      {
+        "name": "DB01_LOGS",
+        "size": 10
+      }
+    ],
+    "nics": [
+      {
+        "network": "MGMT-Zabbix"
+      },
+      {
+        "network": "MGMT-Zabbix"
+      }
+    ]
+  },
+  {
+    "vm_name": "DB02",
+    "template": "Ubuntu-22-Template",
+    "home_server": "CTRL4C-XEN04",
+    "cpu_sockets": 2,
+    "cores_per_socket": 4,
+    "memory_mb": 4096,
+    "power_state": "powered-on",
+    "sr": "Local storage",
+    "os_disk_name": "DB02_OS",
+    "description": "Database2",
+    "tags": [
+      "UAT",
+      "Database"
+    ],
+    "extra_disks": [
+      {
+        "name": "DB02_DATA",
+        "size": 20
+      },
+      {
+        "name": "DB02_LOGS",
+        "size": 10
+      }
+    ],
+    "nics": [
+      {
+        "network": "MGMT-Zabbix"
+      },
+      {
+        "network": "PHY-MGMT"
+      }
+    ]
+  }
+]

@@ -1,0 +1,8 @@
+vm_name,template,home_server,cpu_sockets,cores_per_socket,memory_mb,power_state,sr,os_disk_name,description,tags,extra_disks,nics
+
+DB01,Ubuntu-22-Template,CTRL4C-XEN04,2,4,16384,powered-off,Local storage,DB01_OS,"Database Server","Production;Database;Critical","DB01_DATA:20|DB01_LOGS:10","MGMT-Zabbix|PHY-MGMT"
+
+APP02,Ubuntu-22-Template,CTRL4C-XEN04,2,6,4096,powered-on,Local storage,APP02_OS,"Web Server","UAT;Linux;Ansible","APP02_DATA:50|APP02_BACKUP:10","MGMT-Zabbix|PHY-MGMT"
+
+
+DB02,Ubuntu-22-Template,CTRL4C-XEN04,2,5,16384,powered-on,Local storage,DB02_OS,"Database2 Server","UAT;Database;Non-Critical","DB02_DATA:20|DB02_LOGS:10","MGMT-Zabbix|PHY-MGMT"

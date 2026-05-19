@@ -1,0 +1,142 @@
+---
+- name: XenServer Host Maintenance Automation
+  hosts: localhost
+  gather_facts: no
+
+  vars:
+    xen_host: "172.30.30.247"
+    xen_user: "root"
+
+  tasks:
+
+    - name: Verify SSH connectivity to Xen host
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} "hostname"
+      register: ssh_check
+      changed_when: false
+
+    - name: Show SSH Output
+      debug:
+        var: ssh_check.stdout
+
+    - name: Get Source Host UUID
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe host-list params=uuid --minimal | cut -d',' -f1"
+      register: source_host_uuid
+      changed_when: false
+
+    - name: Show Source Host UUID
+      debug:
+        var: source_host_uuid.stdout
+
+    - name: Get Available Destination Hosts
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe host-list enabled=true params=uuid --minimal | tr ',' '\n' | grep -v '{{ source_host_uuid.stdout }}'"
+      register: available_hosts
+      changed_when: false
+
+    - name: Show Available Hosts
+      debug:
+        var: available_hosts.stdout_lines
+
+    - name: Fail if no destination host available
+      fail:
+        msg: "No destination host available."
+      when: available_hosts.stdout_lines | length == 0
+
+    - name: Set Destination Host UUID
+      set_fact:
+        destination_host_uuid: "{{ available_hosts.stdout_lines[0] }}"
+
+    - name: Show Destination Host UUID
+      debug:
+        var: destination_host_uuid
+
+    - name: Get Running VMs
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe vm-list resident-on={{ source_host_uuid.stdout }} power-state=running is-control-domain=false params=uuid --minimal"
+      register: running_vms
+      changed_when: false
+
+    - name: Convert VM List
+      set_fact:
+        vm_uuid_list: "{{ running_vms.stdout.split(',') if running_vms.stdout | trim != '' else [] }}"
+
+    - name: Show Running VM List
+      debug:
+        var: vm_uuid_list
+
+    - name: Fail if no VMs found
+      fail:
+        msg: "No running VMs found on source host."
+      when: vm_uuid_list | length == 0
+
+    - name: Get VM Names
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe vm-param-get uuid={{ item }} param-name=name-label"
+      loop: "{{ vm_uuid_list }}"
+      register: vm_name_results
+      changed_when: false
+
+    - name: Build VM Details
+      set_fact:
+        vm_details: "{{ vm_details | default([]) + [ {
+          'uuid': item.item,
+          'name': item.stdout
+        } ] }}"
+      loop: "{{ vm_name_results.results }}"
+
+    - name: Show VM Details
+      debug:
+        var: vm_details
+
+    - name: Live Migrate VMs
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe vm-migrate vm={{ item.uuid }} host={{ destination_host_uuid }} live=true"
+      loop: "{{ vm_details }}"
+      register: migration_results
+      ignore_errors: yes
+
+    - name: Show Migration Results
+      debug:
+        msg: |
+          VM: {{ item.item.name }}
+          RC: {{ item.rc }}
+          STDOUT: {{ item.stdout }}
+          STDERR: {{ item.stderr }}
+      loop: "{{ migration_results.results }}"
+
+    - name: Verify Remaining Running VMs
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe vm-list resident-on={{ source_host_uuid.stdout }} power-state=running is-control-domain=false params=uuid --minimal"
+      register: remaining_vms
+      changed_when: false
+
+    - name: Show Remaining VMs
+      debug:
+        var: remaining_vms.stdout
+
+    - name: Fail if VMs still remain
+      fail:
+        msg: "Some VMs are still running on source host."
+      when: remaining_vms.stdout | trim != ""
+
+    - name: Put Host into Maintenance Mode
+      shell: |
+        ssh -o StrictHostKeyChecking=no {{ xen_user }}@{{ xen_host }} \
+        "/opt/xensource/bin/xe host-disable uuid={{ source_host_uuid.stdout }}"
+      register: maintenance_result
+
+    - name: Show Maintenance Mode Result
+      debug:
+        var: maintenance_result.stdout
+
+    - name: Final Status
+      debug:
+        msg: "All VMs migrated successfully and host entered maintenance mode."

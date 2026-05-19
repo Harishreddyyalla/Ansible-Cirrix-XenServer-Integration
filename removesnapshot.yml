@@ -1,0 +1,27 @@
+---
+- hosts: xenserver
+
+  gather_facts: false
+
+  vars:
+    snapshot_name: "prepatch-snapshot"
+
+  tasks:
+
+    - name: Get Snapshot UUID
+      shell: >
+        xe snapshot-list
+        name-label="{{ snapshot_name }}"
+        --minimal
+      register: snapshot_uuid
+
+    - name: Remove Snapshot
+      shell: >
+        xe snapshot-uninstall
+        snapshot-uuid={{ snapshot_uuid.stdout }}
+        force=true
+
+      async: 3600
+      poll: 10
+
+      when: snapshot_uuid.stdout != ""

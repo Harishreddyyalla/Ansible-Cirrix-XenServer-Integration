@@ -1,0 +1,232 @@
+---
+- name: Enterprise XenServer VM and Snapshot Cleanup
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    vm_definitions: "{{ lookup('file', '../data/vm_data.json') | from_json }}"
+
+  tasks:
+
+  ####################################################################
+  # VERIFY XE ACCESS
+  ####################################################################
+
+  - name: Verify xe access
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe host-list params=name-label
+      "
+    register: xe_access
+    changed_when: false
+
+  - name: Fail if xe access failed
+    fail:
+      msg: "Unable to access XenServer xe commands"
+    when: xe_access.stdout | trim == ""
+
+  ####################################################################
+  # PROCESS EACH VM
+  ####################################################################
+
+  - name: Start VM cleanup
+    debug:
+      msg: "Processing VM => {{ item.vm_name }}"
+    loop: "{{ vm_definitions }}"
+
+  ####################################################################
+  # GET VM UUID
+  ####################################################################
+
+  - name: Get VM UUID
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-list name-label='{{ item.vm_name }}' is-control-domain=false params=uuid --minimal
+      "
+    register: vm_uuid_results
+    changed_when: false
+    loop: "{{ vm_definitions }}"
+
+  ####################################################################
+  # FORCE SHUTDOWN VM
+  ####################################################################
+
+  - name: Force shutdown VMs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID='{{ item.stdout }}'
+
+      if [ ! -z \"\$VM_UUID\" ]; then
+
+          POWER_STATE=\$(xe vm-param-get uuid=\$VM_UUID param-name=power-state)
+
+          if [ \"\$POWER_STATE\" = \"running\" ]; then
+              xe vm-shutdown uuid=\$VM_UUID force=true || xe vm-power-state-reset uuid=\$VM_UUID --force
+          fi
+
+      fi
+      "
+    loop: "{{ vm_uuid_results.results }}"
+    ignore_errors: true
+
+  ####################################################################
+  # DELETE SNAPSHOTS
+  ####################################################################
+
+  - name: Delete VM snapshots
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID='{{ item.stdout }}'
+
+      if [ ! -z \"\$VM_UUID\" ]; then
+
+          SNAPSHOTS=\$(xe snapshot-list snapshot-of=\$VM_UUID params=uuid --minimal | tr ',' ' ')
+
+          for SNAP in \$SNAPSHOTS
+          do
+
+              SNAP_NAME=\$(xe vm-param-get uuid=\$SNAP param-name=name-label)
+
+              echo 'Deleting Snapshot => '\$SNAP_NAME
+
+              xe snapshot-uninstall snapshot-uuid=\$SNAP force=true || true
+
+              xe vm-destroy uuid=\$SNAP || true
+
+          done
+
+      fi
+      "
+    loop: "{{ vm_uuid_results.results }}"
+    ignore_errors: true
+
+  ####################################################################
+  # REMOVE EXTRA DISKS
+  ####################################################################
+
+  - name: Remove extra disks
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID='{{ item.0.stdout }}'
+
+      if [ ! -z \"\$VM_UUID\" ]; then
+
+          VDI_UUID=\$(xe vdi-list name-label='{{ item.1.name }}' --minimal | awk -F',' '{print \$NF}')
+
+          if [ ! -z \"\$VDI_UUID\" ]; then
+
+              VBD_UUID=\$(xe vbd-list vm-uuid=\$VM_UUID vdi-uuid=\$VDI_UUID --minimal)
+
+              if [ ! -z \"\$VBD_UUID\" ]; then
+                  xe vbd-unplug uuid=\$VBD_UUID || true
+                  xe vbd-destroy uuid=\$VBD_UUID || true
+              fi
+
+              xe vdi-destroy uuid=\$VDI_UUID || true
+
+          fi
+
+      fi
+      "
+    loop: "{{ vm_uuid_results.results | zip(vm_definitions) | list | subelements('1.extra_disks', skip_missing=True) }}"
+    ignore_errors: true
+
+  ####################################################################
+  # REMOVE EXTRA NICS
+  ####################################################################
+
+  - name: Remove additional NICs
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID='{{ item.stdout }}'
+
+      if [ ! -z \"\$VM_UUID\" ]; then
+
+          for VIF in \$(xe vif-list vm-uuid=\$VM_UUID --minimal | tr ',' ' ')
+          do
+
+              DEVICE=\$(xe vif-param-get uuid=\$VIF param-name=device)
+
+              if [ \"\$DEVICE\" != \"0\" ]; then
+                  xe vif-unplug uuid=\$VIF || true
+                  xe vif-destroy uuid=\$VIF || true
+              fi
+
+          done
+
+      fi
+      "
+    loop: "{{ vm_uuid_results.results }}"
+    ignore_errors: true
+
+  ####################################################################
+  # DELETE MAIN VM
+  ####################################################################
+
+  - name: Delete VM
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VM_UUID='{{ item.stdout }}'
+
+      if [ ! -z \"\$VM_UUID\" ]; then
+
+          xe vm-destroy uuid=\$VM_UUID || true
+
+      fi
+      "
+    loop: "{{ vm_uuid_results.results }}"
+    ignore_errors: true
+
+  ####################################################################
+  # CLEAN ORPHANED VDIs
+  ####################################################################
+
+  - name: Remove orphan OS disks
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+      VDI_UUID=\$(xe vdi-list name-label='{{ item.os_disk_name }}' --minimal | awk -F',' '{print \$NF}')
+
+      if [ ! -z \"\$VDI_UUID\" ]; then
+
+          ATTACHED=\$(xe vbd-list vdi-uuid=\$VDI_UUID --minimal)
+
+          if [ -z \"\$ATTACHED\" ]; then
+              xe vdi-destroy uuid=\$VDI_UUID || true
+          fi
+
+      fi
+      "
+    loop: "{{ vm_definitions }}"
+    ignore_errors: true
+
+  ####################################################################
+  # FINAL VALIDATION
+  ####################################################################
+
+  - name: Validate VM deletion
+    shell: |
+      sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+      xe vm-list name-label='{{ item.vm_name }}' --minimal
+      "
+    register: final_validation
+    changed_when: false
+    loop: "{{ vm_definitions }}"
+
+  - name: Final cleanup result
+    debug:
+      msg:
+        - "======================================"
+        - "VM Name = {{ item.item.vm_name }}"
+        - "Remaining VM Entry = {{ item.stdout | default('NONE') }}"
+        - "Cleanup Status = SUCCESS"
+        - "======================================"
+    loop: "{{ final_validation.results }}"

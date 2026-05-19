@@ -1,0 +1,65 @@
+---
+- name: Upgrade VM Resources
+  hosts: xenserver
+
+  gather_facts: false
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  vars:
+
+    xen_host: "172.30.30.247"
+
+    xen_user: "root"
+
+    vm_name: "web01"
+
+    new_cpu: 4
+
+    new_memory_mb: 4096
+
+  tasks:
+
+    - name: Shutdown VM before resize
+      community.general.xenserver_guest_powerstate:
+
+        hostname: "{{ xen_host }}"
+        username: "{{ xen_user }}"
+        password: "{{ xen_pass }}"
+
+        name: "{{ vm_name }}"
+
+        state: powered-off
+
+        validate_certs: false
+
+    - name: Upgrade CPU and Memory
+      community.general.xenserver_guest:
+
+        hostname: "{{ xen_host }}"
+        username: "{{ xen_user }}"
+        password: "{{ xen_pass }}"
+
+        validate_certs: false
+
+        name: "{{ vm_name }}"
+
+        hardware:
+          num_cpus: "{{ new_cpu }}"
+          memory_mb: "{{ new_memory_mb }}"
+
+        state: present
+
+    - name: Power ON VM
+      community.general.xenserver_guest_powerstate:
+
+        hostname: "{{ xen_host }}"
+        username: "{{ xen_user }}"
+        password: "{{ xen_pass }}"
+
+        name: "{{ vm_name }}"
+
+        state: powered-on
+
+        validate_certs: false

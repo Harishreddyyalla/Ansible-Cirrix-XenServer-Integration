@@ -1,0 +1,116 @@
+---
+- name: Delete Multiple VMs and related resources
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    vm_definitions: "{{ lookup('file', '../data/vm_data.json') | from_json }}"
+
+  tasks:
+
+    ############################################################
+    # POWER OFF VM
+    ############################################################
+
+    - name: Force shutdown VMs
+      community.general.xenserver_guest_powerstate:
+        hostname: "{{ inventory_hostname }}"
+        username: "{{ xen_username }}"
+        password: "{{ xen_password }}"
+        validate_certs: false
+
+        name: "{{ item.vm_name }}"
+        state: powered-off
+
+      loop: "{{ vm_definitions }}"
+      ignore_errors: true
+
+    ############################################################
+    # DETACH & DELETE EXTRA DISKS
+    ############################################################
+
+    - name: Remove extra VBDs and VDIs
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+        VM_UUID=\$(xe vm-list name-label='{{ item.0.vm_name }}' --minimal)
+
+        VDI_UUID=\$(xe vdi-list name-label='{{ item.1.name }}' --minimal | awk -F',' '{print \$NF}')
+
+        VBD_UUID=\$(xe vbd-list vm-uuid=\$VM_UUID vdi-uuid=\$VDI_UUID --minimal)
+
+        if [ ! -z \"\$VBD_UUID\" ]; then
+          xe vbd-unplug uuid=\$VBD_UUID || true
+          xe vbd-destroy uuid=\$VBD_UUID || true
+        fi
+
+        if [ ! -z \"\$VDI_UUID\" ]; then
+          xe vdi-destroy uuid=\$VDI_UUID || true
+        fi
+        "
+      loop: "{{ vm_definitions | subelements('extra_disks') }}"
+      ignore_errors: true
+
+    ############################################################
+    # REMOVE VIFs
+    ############################################################
+
+    - name: Remove additional NICs
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+        VM_UUID=\$(xe vm-list name-label='{{ item.vm_name }}' --minimal)
+
+        for VIF in \$(xe vif-list vm-uuid=\$VM_UUID --minimal | tr ',' ' ')
+        do
+          DEVICE=\$(xe vif-param-get uuid=\$VIF param-name=device)
+
+          if [ \"\$DEVICE\" != \"0\" ]; then
+            xe vif-unplug uuid=\$VIF || true
+            xe vif-destroy uuid=\$VIF || true
+          fi
+        done
+        "
+      loop: "{{ vm_definitions }}"
+      ignore_errors: true
+
+    ############################################################
+    # DELETE VM
+    ############################################################
+
+    - name: Delete VMs
+      community.general.xenserver_guest:
+        hostname: "{{ inventory_hostname }}"
+        username: "{{ xen_username }}"
+        password: "{{ xen_password }}"
+        validate_certs: false
+
+        name: "{{ item.vm_name }}"
+        state: absent
+
+      loop: "{{ vm_definitions }}"
+      ignore_errors: true
+
+    ############################################################
+    # CLEAN ORPHAN OS DISKS
+    ############################################################
+
+    - name: Remove renamed OS disks if orphaned
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+
+        VDI_UUID=\$(xe vdi-list name-label='{{ item.os_disk_name }}' --minimal | awk -F',' '{print \$NF}')
+
+        if [ ! -z \"\$VDI_UUID\" ]; then
+          ATTACHED=\$(xe vbd-list vdi-uuid=\$VDI_UUID --minimal)
+
+          if [ -z \"\$ATTACHED\" ]; then
+            xe vdi-destroy uuid=\$VDI_UUID
+          fi
+        fi
+        "
+      loop: "{{ vm_definitions }}"
+      ignore_errors: true

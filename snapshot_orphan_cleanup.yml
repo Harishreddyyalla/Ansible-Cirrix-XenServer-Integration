@@ -1,0 +1,114 @@
+---
+- name: Cleanup orphan Xen snapshots and disks
+  hosts: xenservers
+  gather_facts: false
+
+  vars_files:
+    - ../vars/vault.yml
+
+  vars:
+    snapshot_retention_minutes: 5
+
+  tasks:
+
+    #################################################################
+    # GET ALL SNAPSHOTS
+    #################################################################
+
+    - name: Get snapshot UUIDs
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} "
+        xe vm-list is-a-snapshot=true --minimal
+        "
+      register: snapshot_list
+      changed_when: false
+
+    - name: Convert snapshot list
+      set_fact:
+        snapshots: "{{ snapshot_list.stdout.split(',') }}"
+      when: snapshot_list.stdout | trim != ""
+
+    #################################################################
+    # PROCESS EACH SNAPSHOT
+    #################################################################
+
+    - name: Process snapshots
+      shell: |
+        sshpass -p '{{ xen_password }}' ssh -o StrictHostKeyChecking=no root@{{ inventory_hostname }} '
+
+        SNAP_UUID="{{ item }}"
+
+        SNAP_NAME=$(xe vm-param-get uuid=$SNAP_UUID param-name=name-label)
+
+        SNAP_TIME=$(xe vm-param-get uuid=$SNAP_UUID param-name=snapshot-time)
+
+        SNAP_PARENT=$(xe vm-param-get uuid=$SNAP_UUID param-name=snapshot-of)
+
+        #############################################################
+        # CHECK PARENT VM EXISTS
+        #############################################################
+
+        VM_EXISTS=$(xe vm-list uuid=$SNAP_PARENT --minimal)
+
+        #############################################################
+        # CALCULATE SNAPSHOT AGE
+        #############################################################
+
+        SNAP_EPOCH=$(date -d "$SNAP_TIME" +%s 2>/dev/null)
+
+        CURRENT_EPOCH=$(date +%s)
+
+        AGE_MINUTES=$(( (CURRENT_EPOCH - SNAP_EPOCH) / 60 ))
+
+        #############################################################
+        # DELETE IF VM DOES NOT EXIST
+        #############################################################
+
+        if [ -z "$VM_EXISTS" ] && [ "$AGE_MINUTES" -ge {{ snapshot_retention_minutes }} ]; then
+
+            echo "Deleting orphan snapshot: $SNAP_NAME"
+
+            #########################################################
+            # REMOVE VBDs
+            #########################################################
+
+            for VBD in $(xe vbd-list vm-uuid=$SNAP_UUID --minimal | tr "," " ")
+            do
+                xe vbd-unplug uuid=$VBD 2>/dev/null || true
+                xe vbd-destroy uuid=$VBD 2>/dev/null || true
+            done
+
+            #########################################################
+            # REMOVE VDIs
+            #########################################################
+
+            for VDI in $(xe vdi-list snapshot-of=$SNAP_UUID --minimal | tr "," " ")
+            do
+                xe vdi-destroy uuid=$VDI 2>/dev/null || true
+            done
+
+            #########################################################
+            # REMOVE SNAPSHOT VM OBJECT
+            #########################################################
+
+            xe snapshot-uninstall snapshot-uuid=$SNAP_UUID force=true 2>/dev/null || \
+            xe vm-destroy uuid=$SNAP_UUID 2>/dev/null || true
+
+        else
+
+            echo "Keeping snapshot: $SNAP_NAME"
+
+        fi
+        '
+      loop: "{{ snapshots }}"
+      when: snapshots is defined
+      register: cleanup_result
+      changed_when: true
+
+    #################################################################
+    # SHOW RESULTS
+    #################################################################
+
+    - name: Show cleanup result
+      debug:
+        var: cleanup_result.results
